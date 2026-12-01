@@ -77,9 +77,30 @@ namespace SOEM_FrontEnd.Ethercat.ESI
         {
             var files = LoadAllFromDirectory(directoryPath);
             var devices = new List<ESIDevice>();
+            var filesByPath = files.ToDictionary(file => file.SourcePath, StringComparer.OrdinalIgnoreCase);
+            var moduleCatalogs = files.GroupBy(file => file.VendorId).ToDictionary(
+                vendor => vendor.Key,
+                vendor => vendor.SelectMany(file => file.Modules).ToLookup(module => module.Key));
 
             foreach (var f in files)
             {
+                var modularDevices = f.Devices.Where(device => device.SupportsMdp).ToList();
+                if (modularDevices.Count > 0)
+                {
+                    var modules = new Dictionary<uint, ESIModule>(f.Modules);
+                    foreach (string reference in f.InfoReferences)
+                    {
+                        string path = Path.GetFullPath(reference.Replace('\\', Path.DirectorySeparatorChar),
+                            Path.GetDirectoryName(f.SourcePath));
+                        if (!filesByPath.TryGetValue(path, out var moduleFile) || moduleFile.VendorId != f.VendorId)
+                            continue;
+
+                        foreach (var (ident, module) in moduleFile.Modules)
+                            modules.TryAdd(ident, module);
+                    }
+                    foreach (var device in modularDevices)
+                        device.MdpResolver = new MdpResolver(device, modules, moduleCatalogs[f.VendorId]);
+                }
                 devices.AddRange(f.Devices);
             }
 

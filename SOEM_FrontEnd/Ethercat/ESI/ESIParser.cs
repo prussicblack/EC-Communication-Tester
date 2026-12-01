@@ -26,7 +26,7 @@ namespace SOEM_FrontEnd.Ethercat.ESI
             if (vendorElem == null)
                 throw new Exception("No <Vendor> element");
 
-            var vendorIdElem = vendorElem.Element("Id");
+            var vendorIdElem = vendorElem.Element(ns + "Id");
             if (vendorIdElem == null)
                 throw new Exception("Vendor Id attribute missing");
 
@@ -45,22 +45,42 @@ namespace SOEM_FrontEnd.Ethercat.ESI
             {
                 VendorId = vendorId,
                 VendorName = vendorName,
-                ImageData = ImageData
+                ImageData = ImageData,
+                SourcePath = Path.GetFullPath(path)
             };
+            esi.InfoReferences.AddRange(root.Elements(ns + "InfoReference")
+                .Select(reference => reference.Value.Trim()).Where(reference => reference.Length > 0));
 
 
-            // Devices
-            var descriptions = root.Element(ns + "Descriptions");
+            var descriptions = root.Name.LocalName == "EtherCATModule"
+                ? root
+                : root.Element(ns + "Descriptions");
             if (descriptions == null)
                 throw new Exception(path + "No <Descriptions>");
 
             var devicesElem = descriptions.Element(ns + "Devices");
-            if (devicesElem == null)
-                throw new Exception(path + "No <Devices>");
-
-            foreach (var devElem in devicesElem.Elements(ns + "Device"))
+            foreach (var devElem in devicesElem?.Elements(ns + "Device") ?? Enumerable.Empty<XElement>())
             {
                 esi.Devices.Add(ParseDevice(devElem, ns, vendorId));
+            }
+
+            foreach (var moduleElement in descriptions.Element(ns + "Modules")?.Elements(ns + "Module")
+                ?? Enumerable.Empty<XElement>())
+            {
+                var type = moduleElement.Element(ns + "Type");
+                var ident = type?.Attribute("ModuleIdent") ?? moduleElement.Attribute("ModuleIdent");
+                uint moduleIdent = ParseUint(ident?.Value);
+                if (moduleIdent == 0)
+                    continue;
+
+                var module = new ESIModule
+                {
+                    Name = (string)moduleElement.Element(ns + "Name") ?? (string)type ?? ""
+                };
+                ParseDictionaries(moduleElement, ns, module.Datatypes, module.SDOObjects);
+                module.RxPdos.AddRange(moduleElement.Elements(ns + "RxPdo").Select(pdo => ParsePdo(pdo, ns)));
+                module.TxPdos.AddRange(moduleElement.Elements(ns + "TxPdo").Select(pdo => ParsePdo(pdo, ns)));
+                esi.Modules.TryAdd(moduleIdent, module);
             }
 
             return esi;
@@ -117,26 +137,14 @@ namespace SOEM_FrontEnd.Ethercat.ESI
                     //device.DiagMessages.Add(ParseDiagMessage(diagmsg, ns));
                 }
 
-                //Profile - Dictionary
-                var dictionary = profile.Element(ns + "Dictionary");
-                if (dictionary != null)
-                {
-                    //DataType
-                    var DataTypes = dictionary.Element(ns + "DataTypes");
-                    List<ESIDataType> sdoDataTypes = ParseDataTypes(DataTypes, ns);
-                    foreach (var datatype in sdoDataTypes)
-                    {
-                        device.Datatypes.Add(datatype.Name, datatype);
-                    }
+            }
 
-                    //SDO Object.
-                    var Objects = dictionary.Element(ns + "Objects");
-                    List<ESISDOObject> sdoObjects = ParseSDOObjects(Objects, ns);
-                    foreach (var item in sdoObjects)
-                    {
-                        device.SDOObjects.Add(item.Index.ToString(), item);
-                    }
-                }
+            ParseDictionaries(dev, ns, device.Datatypes, device.SDOObjects);
+            if (device.SupportsMdp)
+            {
+                var slots = dev.Element(ns + "Slots");
+                device.SlotIndexIncrement = ReadOptionalUint(slots, "SlotIndexIncrement");
+                device.SlotPdoIncrement = ReadOptionalUint(slots, "SlotPdoIncrement");
             }
             
             //이하부 테스트 필요.
@@ -173,19 +181,32 @@ namespace SOEM_FrontEnd.Ethercat.ESI
             return device;
         }
 
+        private static void ParseDictionaries(XElement owner, XNamespace ns,
+            Dictionary<string, ESIDataType> dataTypes, Dictionary<string, ESISDOObject> objects)
+        {
+            foreach (var dictionary in owner.Elements(ns + "Profile").Elements(ns + "Dictionary"))
+            {
+                foreach (var dataType in ParseDataTypes(dictionary.Element(ns + "DataTypes"), ns))
+                    dataTypes.TryAdd(dataType.Name, dataType);
+
+                foreach (var sdoObject in ParseSDOObjects(dictionary.Element(ns + "Objects"), ns))
+                    objects.TryAdd(sdoObject.Index.ToString(), sdoObject);
+            }
+        }
+
         private static List<ESISDOObject> ParseSDOObjects(XElement ObjectsElement, XNamespace ns)
         {
             List<ESISDOObject> ret = new ();
 
-            foreach (var objectElement in ObjectsElement.Elements(ns+"Object"))
+            foreach (var objectElement in ObjectsElement?.Elements(ns + "Object") ?? Enumerable.Empty<XElement>())
             {
 
-                var index = objectElement.Element("Index");
-                var Name = objectElement.Element("Name");
+                var index = objectElement.Element(ns + "Index");
+                var Name = objectElement.Element(ns + "Name");
 
-                var Type = objectElement.Element("Type");
-                var BitSize = objectElement.Element("BitSize");
-                var Flags = objectElement.Element("Flags");
+                var Type = objectElement.Element(ns + "Type");
+                var BitSize = objectElement.Element(ns + "BitSize");
+                var Flags = objectElement.Element(ns + "Flags");
 
                 Flags flags = new Flags();
 
@@ -196,7 +217,9 @@ namespace SOEM_FrontEnd.Ethercat.ESI
 
                 ESISDOObject sdoobject = new ESISDOObject();
 
-                sdoobject.Index = (ushort)ParseUint(index.Value);
+                sdoobject.Index = checked((ushort)ParseUint(index.Value));
+                sdoobject.DependOnSlot = ReadBoolean(index, "DependOnSlot");
+                sdoobject.DependOnSlotGroup = ReadBoolean(index, "DependOnSlotGroup");
                 sdoobject.Name = Name.Value ?? "";
                 sdoobject.DataType = Type.Value ?? "";
                 sdoobject.BitSize = (ushort)ParseUint(BitSize.Value);
@@ -213,11 +236,12 @@ namespace SOEM_FrontEnd.Ethercat.ESI
         {
             var ret = new List<ESIDataType>();
 
-            foreach (var DataTypesElement in DataTypesElements.Elements(ns + "DataType"))
+            foreach (var DataTypesElement in DataTypesElements?.Elements(ns + "DataType") ?? Enumerable.Empty<XElement>())
             {
                 var Name = DataTypesElement.Element(ns + "Name");
                 var BitSize = DataTypesElement.Element(ns + "BitSize");
                 var BaseType = DataTypesElement.Element(ns + "BaseType");
+                var array = DataTypesElement.Element(ns + "ArrayInfo");
                 var SubItems = DataTypesElement.Elements(ns + "SubItem");
 
                 var SubItemTypes = new List<ESISubDataType>();
@@ -297,6 +321,8 @@ namespace SOEM_FrontEnd.Ethercat.ESI
                 DeviceDataType.Name = Name != null ? Name.Value : "";
                 DeviceDataType.BitSize = (ushort)(BitSize != null ? ParseUint(BitSize.Value) : 0);
                 DeviceDataType.BaseType = BaseType != null ? BaseType.Value : "";
+                DeviceDataType.ArrayLowerBound = int.TryParse((string)array?.Element(ns + "LBound"), out int lowerBound) ? lowerBound : 0;
+                DeviceDataType.ArrayLength = int.TryParse((string)array?.Element(ns + "Elements"), out int length) ? length : 0;
                 DeviceDataType.SubType = SubItemTypes;
 
                 ret.Add(DeviceDataType);
@@ -308,12 +334,12 @@ namespace SOEM_FrontEnd.Ethercat.ESI
 
         private static Flags ParseFlags(XElement FlagsElement, XNamespace ns)
         {
-            var FlagsAccess = FlagsElement.Element("Access");
+            var FlagsAccess = FlagsElement.Element(ns + "Access");
 
             var WriteRestrictions = FlagsAccess?.Attribute("WriteRestrictions");
 
-            var FlagsCategory = FlagsElement.Element("Category");
-            var FlagsPdoMapping = FlagsElement.Element("PdoMapping");
+            var FlagsCategory = FlagsElement.Element(ns + "Category");
+            var FlagsPdoMapping = FlagsElement.Element(ns + "PdoMapping");
 
             Flags flags = new Flags
             {
@@ -444,7 +470,7 @@ namespace SOEM_FrontEnd.Ethercat.ESI
 
         private static ESIPDO ParsePdo(XElement pdoElem, XNamespace ns)
         {
-            var indexAttr = pdoElem.Element("Index");
+            var indexAttr = pdoElem.Element(ns + "Index");
             if (indexAttr == null)
                 throw new Exception("Pdo missing Index attribute");
 
@@ -454,6 +480,8 @@ namespace SOEM_FrontEnd.Ethercat.ESI
             var pdo = new ESIPDO
             {
                 Index = index,
+                DependOnSlot = ReadBoolean(indexAttr, "DependOnSlot"),
+                DependOnSlotGroup = ReadBoolean(indexAttr, "DependOnSlotGroup"),
                 Name = name
             };
 
@@ -496,6 +524,8 @@ namespace SOEM_FrontEnd.Ethercat.ESI
                 pdo.Entries.Add(new ESIPDOEntry
                 {
                     Index = (ushort)ParseUint(eIdx.Value),
+                    DependOnSlot = ReadBoolean(eIdx, "DependOnSlot"),
+                    DependOnSlotGroup = ReadBoolean(eIdx, "DependOnSlotGroup"),
                     SubIndex = subIndex,
                     BitLength = (byte)ParseUint(eBits.Value),
                     Name = (string)e.Element(ns + "Name") ?? "",
@@ -504,6 +534,19 @@ namespace SOEM_FrontEnd.Ethercat.ESI
             }
 
             return pdo;
+        }
+
+        private static bool ReadBoolean(XElement element, string name)
+        {
+            string value = (string)element?.Attribute(name);
+            return value == "1" || (bool.TryParse(value, out bool enabled) && enabled);
+        }
+
+        private static uint? ReadOptionalUint(XElement element, string name)
+        {
+            var attribute = element?.Attributes()
+                .FirstOrDefault(item => string.Equals(item.Name.LocalName, name, StringComparison.OrdinalIgnoreCase));
+            return attribute == null ? null : ParseUint(attribute.Value);
         }
 
         private static uint ParseUint(string s)

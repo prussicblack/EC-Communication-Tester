@@ -4,6 +4,8 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using SOEM_FrontEnd.Ethercat.EthercatProfile.Interfaces;
+using SOEM_FrontEnd.Ethercat.ESI;
+using static SOEM_FrontEnd.Ethercat.ESI.ESIXMLData;
 
 namespace SOEM_FrontEnd.Ethercat.EthercatProfile
 {
@@ -36,6 +38,7 @@ namespace SOEM_FrontEnd.Ethercat.EthercatProfile
         //PDO Map View
         private readonly List<PdoMapRow> _rxPdoMapRows = new List<PdoMapRow>();
         private readonly List<PdoMapRow> _txPdoMapRows = new List<PdoMapRow>();
+        private MdpLayout _mdpLayout;
 
 
         public void PublishSnapshots()
@@ -85,11 +88,12 @@ namespace SOEM_FrontEnd.Ethercat.EthercatProfile
 
         protected void SetCurrentPdoMapRows(List<uint> rxAllMap, List<uint> txAllMap)
         {
-            BuildCurrentPdoMapRows(_rxPdoMapRows, rxAllMap);
-            BuildCurrentPdoMapRows(_txPdoMapRows, txAllMap);
+            BuildCurrentPdoMapRows(_rxPdoMapRows, rxAllMap, _mdpLayout?.RxPdoMetadata);
+            BuildCurrentPdoMapRows(_txPdoMapRows, txAllMap, _mdpLayout?.TxPdoMetadata);
         }
 
-        private static void BuildCurrentPdoMapRows(List<PdoMapRow> target, List<uint> allMap)
+        private static void BuildCurrentPdoMapRows(List<PdoMapRow> target, List<uint> allMap,
+            IReadOnlyList<ESIPDOEntry> metadata)
         {
             target.Clear();
 
@@ -108,6 +112,7 @@ namespace SOEM_FrontEnd.Ethercat.EthercatProfile
                 byte subIndex = (byte)(raw >> 8);
                 byte bitLength = (byte)(raw & 0xFF);
 
+                ESIPDOEntry entry = metadata?.Count == allMap.Count ? metadata[i] : null;
                 PdoMapRow row = new PdoMapRow
                 {
                     No = i + 1,
@@ -115,12 +120,27 @@ namespace SOEM_FrontEnd.Ethercat.EthercatProfile
                     Index = index,
                     SubIndex = subIndex,
                     BitLength = bitLength,
-                    BitOffset = bitOffset
+                    BitOffset = bitOffset,
+                    EsiName = entry?.Name ?? "",
+                    EsiDataType = entry?.DataType ?? ""
                 };
 
                 target.Add(row);
 
                 bitOffset += bitLength;
+            }
+        }
+
+        internal void SetPdoMapping(List<uint> rxAllMap, List<uint> txAllMap, MdpLayout layout)
+        {
+            _mdpLayout = layout;
+            try
+            {
+                SetPdoMapping(rxAllMap, txAllMap);
+            }
+            finally
+            {
+                _mdpLayout = null;
             }
         }
 

@@ -1,4 +1,4 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
 using Microsoft.Extensions.Logging;
@@ -454,6 +454,7 @@ namespace SOEM_FrontEnd.DataMap
         private readonly Dictionary<SDOKey, SDOFlatObject> _leafRowByKey = new Dictionary<SDOKey, SDOFlatObject>();
 
         private List<SDOKey> _cachedKeys;
+        private List<SDOFlatObject> _moduleRows = new();
 
         private long _seq;
 
@@ -490,66 +491,82 @@ namespace SOEM_FrontEnd.DataMap
                 var obj = kv.Value;
                 if (obj == null) continue;
 
-                ESIDataType dt;
-                if (!dtByName.TryGetValue(obj.DataType, out dt))
-                {
-                    //datatype 없으면 ESI/파서 문제로 봄
+                if (!dtByName.TryGetValue(obj.DataType, out var dataType) && !Device.SupportsMdp)
                     throw new InvalidOperationException("Datatype not found: " + obj.DataType + " @ Index 0x" + obj.Index.ToString("X4"));
-                }
+                AddObject(Rows, Slaveno, obj.Index, obj, dataType, dtByName);
+            }
+        }
 
-                // scalar => sub0 leaf 1개
-                if (dt.SubType == null || dt.SubType.Count == 0)
+        private void AddObject(ICollection<SDOFlatObject> rows, int slaveNo, ushort index,
+            ESISDOObject obj, ESIDataType dataType, IReadOnlyDictionary<string, ESIDataType> dataTypes = null)
+        {
+            if (dataType?.SubType == null || dataType.SubType.Count == 0)
+            {
+                ushort bitSize = dataType?.BitSize is > 0 ? dataType.BitSize : obj.BitSize;
+                AddLeaf(rows, slaveNo, index, 0, obj.Name, "", obj.DataType, bitSize, obj.Flags);
+                return;
+            }
+
+            AddGroupRow(rows, slaveNo, index, obj.Name, obj.DataType, obj.BitSize, obj.Flags);
+            foreach (var sub in dataType.SubType)
+            {
+                string subType = string.IsNullOrWhiteSpace(sub.Type) ? obj.DataType : sub.Type;
+                Flags flags = MergeFlags(obj.Flags, sub.Flag);
+                if ((index is 0xF030 or 0xF050) &&
+                    dataTypes != null && dataTypes.TryGetValue(subType, out var array) &&
+                    array.ArrayLowerBound is >= 1 and <= 255 && array.ArrayLength is >= 1 and <= 255 &&
+                    array.BitSize == 32 * array.ArrayLength && !string.IsNullOrWhiteSpace(array.BaseType))
                 {
-                    ushort bitSize = dt.BitSize;
-                    if (bitSize == 0) bitSize = obj.BitSize;
-
-                    AddLeaf(Slaveno, obj.Index, 0, indexName: obj.Name, subName: "", dataType: obj.DataType, bitSize: bitSize, flags: obj.Flags);
+                    int end = Math.Min(256, array.ArrayLowerBound + array.ArrayLength);
+                    for (int slot = array.ArrayLowerBound; slot < end; slot++)
+                        AddLeaf(rows, slaveNo, index, (byte)slot, obj.Name, "SubIndex " + slot.ToString("D3"), array.BaseType, 32, flags);
                     continue;
                 }
 
-                // record/array => 그룹행 1개 + leaf N개
-                AddGroupRow(Slaveno, obj.Index,
-                    indexName: obj.Name,
-                    dataType: obj.DataType,
-                    bitSize: obj.BitSize,
-                    flags: obj.Flags);
-
-                for (int i = 0; i < dt.SubType.Count; i++)
-                {
-                    var sub = dt.SubType[i];
-
-                    string subType = sub.Type;
-                    if (string.IsNullOrWhiteSpace(subType))
-                        subType = obj.DataType;
-
-                    string subName = sub.Name;
-                    if (string.IsNullOrWhiteSpace(subName))
-                        subName = "SubIndex " + sub.SubIndex.ToString("D3");
-
-                    Flags mergedFlags = MergeFlags(obj.Flags, sub.Flag);
-
-                    AddLeaf(Slaveno, 
-                        obj.Index, 
-                        sub.SubIndex, 
-                        indexName: obj.Name,
-                        subName: subName,
-                        dataType: subType,
-                        bitSize: sub.BitSize,
-                        flags: mergedFlags);
-                }
+                string subName = string.IsNullOrWhiteSpace(sub.Name) ? "SubIndex " + sub.SubIndex.ToString("D3") : sub.Name;
+                AddLeaf(rows, slaveNo, index, sub.SubIndex, obj.Name, subName, subType, sub.BitSize, flags);
             }
+        }
 
+        internal void ReplaceModuleObjects(int slaveNo, MdpLayout layout)
+        {
+            lock (_lock)
+            {
+                var oldRows = _moduleRows;
+                var newRows = new List<SDOFlatObject>();
+                foreach (var row in oldRows)
+                {
+                    if (!row.HasSubIndex)
+                    {
+                        var key = new SDOKey(slaveNo, row.Index, row.SubIndex);
+                        _dic.Remove(key);
+                        _leafRowByKey.Remove(key);
+                    }
+                }
 
+                foreach (var (index, description) in layout.SdoObjects)
+                    AddObject(newRows, slaveNo, index, description.Object, description.DataType);
+
+                _moduleRows = newRows;
+                _cachedKeys = null;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    foreach (var row in oldRows)
+                        Rows.Remove(row);
+                    foreach (var row in newRows)
+                        Rows.Add(row);
+                });
+            }
         }
 
 
-        //ESI없을때...
         public SDOStore(int slaveNo)
         {
             _log = OPLogger.CreateLogger("SOEM_FrontEnd");
         }
 
-        private void AddGroupRow(int slaveno, ushort index, string indexName, string dataType, ushort bitSize, Flags flags)
+        private static void AddGroupRow(ICollection<SDOFlatObject> rows, int slaveno, ushort index,
+            string indexName, string dataType, ushort bitSize, Flags flags)
         {
             var row = new SDOFlatObject
             {
@@ -564,30 +581,21 @@ namespace SOEM_FrontEnd.DataMap
                 Flags = flags
             };
 
-            Rows.Add(row);
+            rows.Add(row);
         }
 
-        private void AddLeaf(int slaveno, ushort index, byte subIndex, string indexName, string subName, string dataType, ushort bitSize, Flags flags)
+        private void AddLeaf(ICollection<SDOFlatObject> rows, int slaveno, ushort index, byte subIndex,
+            string indexName, string subName, string dataType, ushort bitSize, Flags flags)
         {
             SDOKey key = new SDOKey(slaveno, index, subIndex);
 
             // 1.Point 등록(런타임)
-            SDOPoint p = new SDOPoint
+            if (!_dic.TryGetValue(key, out var point))
             {
-                DataType = dataType,
-
-                ReadStatus = SDOReadStatus.None,
-                WriteStatus = SDOWriteStatus.None,
-
-                LastUpdateUtc = DateTime.MinValue,
-                Seq = 0,
-                AbortCode = 0,
-                Error = null,
-                LastRaw = null
-            };
-
-            // 중복 방지: 인덱서로 덮어쓰기
-            _dic[key] = p;
+                point = new SDOPoint();
+                _dic.Add(key, point);
+            }
+            point.DataType = dataType;
 
             // 2.Row 등록(UI)
             SDOFlatObject row = new SDOFlatObject
@@ -603,7 +611,7 @@ namespace SOEM_FrontEnd.DataMap
                 Flags = flags
             };
 
-            Rows.Add(row);
+            rows.Add(row);
             _leafRowByKey[key] = row;
         }
 
@@ -665,8 +673,7 @@ namespace SOEM_FrontEnd.DataMap
             }
 
             //Row 갱신은 UIThread에서 하는 게 안전하므로, 이벤트로 던짐
-            SDOFlatObject row;
-            _leafRowByKey.TryGetValue(key, out row);
+            SDOFlatObject row = TryGetRow(key);
 
             var handler = PointUpdated;
             if (handler != null) handler(key, p, row);
@@ -716,8 +723,7 @@ namespace SOEM_FrontEnd.DataMap
                 }
             }
 
-            SDOFlatObject row;
-            _leafRowByKey.TryGetValue(key, out row);
+            SDOFlatObject row = TryGetRow(key);
 
             var handler = PointUpdated;
             if (handler != null) handler(key, p, row);
@@ -755,8 +761,7 @@ namespace SOEM_FrontEnd.DataMap
                 }
             }
 
-            SDOFlatObject row;
-            _leafRowByKey.TryGetValue(key, out row);
+            SDOFlatObject row = TryGetRow(key);
 
             Action<SDOKey, SDOPoint, SDOFlatObject> handler = PointUpdated;
             if (handler != null)
@@ -773,20 +778,19 @@ namespace SOEM_FrontEnd.DataMap
 
         public IReadOnlyList<SDOKey> GetAllSDOKeyList()
         {
-            //가져가서 재할당 방지로 IReadOnlyList사용.
-            if (_cachedKeys != null)
-                return _cachedKeys;
-
-            List<SDOKey> keylist = new List<SDOKey>(_dic.Count);
-            foreach (var key in _dic.Keys)
+            lock (_lock)
             {
-                keylist.Add(key);
+                _cachedKeys ??= new List<SDOKey>(_dic.Keys);
+                return _cachedKeys;
             }
-
-            _cachedKeys = keylist;
-
-            return _cachedKeys;
         }
+
+        internal SDOFlatObject TryGetRow(SDOKey key)
+        {
+            lock (_lock)
+                return _leafRowByKey.GetValueOrDefault(key);
+        }
+
 
         public SDOPoint TryGetPoint(SDOKey key)
         {
@@ -1244,6 +1248,8 @@ namespace SOEM_FrontEnd.DataMap
         private readonly SDOStore _sdo;
 
         private readonly DeviceESIInfo _deviceInfo;
+        internal MdpResolver MdpResolver => _deviceInfo.ESIDeviceInfo?.MdpResolver;
+        internal MdpLayout MdpLayout { get; set; }
 
 
         //나중에 SlaveInfo 처리하면서 같이 할것.

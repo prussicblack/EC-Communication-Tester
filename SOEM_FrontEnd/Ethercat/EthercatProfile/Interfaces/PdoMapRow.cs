@@ -18,6 +18,9 @@ namespace SOEM_FrontEnd.Ethercat.EthercatProfile.Interfaces
 
         public int BitOffset { get; set; }
 
+        internal string EsiName { get; set; } = "";
+        internal string EsiDataType { get; set; } = "";
+
         public int ByteOffset
         {
             get { return BitOffset >> 3; }

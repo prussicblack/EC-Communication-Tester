@@ -19,6 +19,9 @@ namespace SOEM_FrontEnd.Ethercat.ESI
 
             public string ImageData { get; set; } = "";
             public List<ESIDevice> Devices { get; set; } = new List<ESIDevice>();
+            internal Dictionary<uint, ESIModule> Modules { get; } = new();
+            internal string SourcePath { get; set; }
+            internal List<string> InfoReferences { get; } = new();
         }
 
         public sealed class ESIDevice
@@ -43,6 +46,19 @@ namespace SOEM_FrontEnd.Ethercat.ESI
             public List<ESIPDO> RxPdos { get; set; } = new List<ESIPDO>();
             public List<ESIPDO> TxPdos { get; set; } = new List<ESIPDO>();
             public List<ESIDcObject> Dc { get; set; } = new List<ESIDcObject>();
+            internal MdpResolver MdpResolver { get; set; }
+            internal bool SupportsMdp => SDOObjects.ContainsKey((0xF000).ToString());
+            internal uint? SlotIndexIncrement { get; set; }
+            internal uint? SlotPdoIncrement { get; set; }
+        }
+
+        internal sealed class ESIModule
+        {
+            internal string Name { get; set; }
+            internal Dictionary<string, ESIDataType> Datatypes { get; } = new(StringComparer.OrdinalIgnoreCase);
+            internal Dictionary<string, ESISDOObject> SDOObjects { get; } = new();
+            internal List<ESIPDO> RxPdos { get; } = new();
+            internal List<ESIPDO> TxPdos { get; } = new();
         }
 
         public sealed class Profile
@@ -53,6 +69,8 @@ namespace SOEM_FrontEnd.Ethercat.ESI
         public sealed class ESIPDO
         {
             public ushort Index { get; set; }
+            internal bool DependOnSlot { get; set; }
+            internal bool DependOnSlotGroup { get; set; }
             public string Name { get; set; } = "";
 
             public int Sm { get; set; }
@@ -119,6 +137,8 @@ namespace SOEM_FrontEnd.Ethercat.ESI
         public sealed class ESIPDOEntry
         {
             public ushort Index { get; set; }
+            internal bool DependOnSlot { get; set; }
+            internal bool DependOnSlotGroup { get; set; }
             public byte SubIndex { get; set; }
             public byte BitLength { get; set; }
             public string Name { get; set; } = "";
@@ -134,6 +154,8 @@ namespace SOEM_FrontEnd.Ethercat.ESI
         public sealed class ESISDOObject
         {
             public ushort Index { get; set; }
+            internal bool DependOnSlot { get; set; }
+            internal bool DependOnSlotGroup { get; set; }
             public string Name { get; set; } = "";
             public string DataType { get; set; } = "";
             public ushort BitSize { get; set; } = 0;
@@ -168,6 +190,8 @@ namespace SOEM_FrontEnd.Ethercat.ESI
             public ushort BitSize { get; set; }
 
             public string BaseType { get; set; } = "";
+            internal int ArrayLowerBound { get; set; }
+            internal int ArrayLength { get; set; }
 
             public List<ESISubDataType> SubType { get; set; } = new List<ESISubDataType>();
         }

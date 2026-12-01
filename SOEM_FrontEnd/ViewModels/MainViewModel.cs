@@ -2058,12 +2058,7 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         {
             get
             {
-                if (_sdoRow == null)
-                {
-                    return "";
-                }
-
-                return _sdoRow.DisplayName;
+                return _sdoRow?.DisplayName ?? _mapRow.EsiName;
             }
         }
 
@@ -2071,12 +2066,7 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         {
             get
             {
-                if (_sdoRow == null)
-                {
-                    return "";
-                }
-
-                return _sdoRow.DataType;
+                return _sdoRow?.DataType ?? _mapRow.EsiDataType;
             }
         }
 

@@ -132,14 +132,8 @@ namespace SOEM_FrontEnd.Ethercat.EthercatProfile
                     channelNoByBaseIndex.Add(mapRow.Index, channelNo);
                 }
 
-                string dataType = "";
-                string name = "";
-
-                if (sdoRow != null)
-                {
-                    dataType = sdoRow.DataType;
-                    name = sdoRow.DisplayName;
-                }
+                string dataType = sdoRow?.DataType ?? mapRow.EsiDataType;
+                string name = sdoRow?.DisplayName ?? mapRow.EsiName;
 
                 ValueRawType rawType = GetRawType(dataType, mapRow.BitLength);
 
@@ -545,32 +539,7 @@ namespace SOEM_FrontEnd.Ethercat.EthercatProfile
 
         private static SDOFlatObject FindSdoRow(SlaveStore store, ushort index, byte subIndex)
         {
-            if (store == null || store.SdoRows == null)
-            {
-                return null;
-            }
-
-            for (int i = 0; i < store.SdoRows.Count; i++)
-            {
-                SDOFlatObject row = store.SdoRows[i];
-
-                if (row == null)
-                {
-                    continue;
-                }
-
-                if (row.HasSubIndex)
-                {
-                    continue;
-                }
-
-                if (row.Index == index && row.SubIndex == subIndex)
-                {
-                    return row;
-                }
-            }
-
-            return null;
+            return store?.SdoStore.TryGetRow(new SDOKey(store.SlaveNo, index, subIndex));
         }
 
         private static ValueRawType GetRawType(string dataType, int bitLength)

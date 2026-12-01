@@ -4,6 +4,7 @@ using SOEM_FrontEnd.DataMap;
 using SOEM_FrontEnd.Ethercat;
 using SOEM_FrontEnd.Ethercat.EthercatProfile;
 using SOEM_FrontEnd.Ethercat.EthercatProfile.Interfaces;
+using SOEM_FrontEnd.Ethercat.ESI;
 using SOEM_FrontEnd.Model;
 using SOEM_FrontEnd.Util.Logging;
 using SOEM_FrontEnd.ViewModels;
@@ -11,6 +12,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
+using static SOEM_FrontEnd.Ethercat.ESI.ESIXMLData;
 
 namespace SOEM_FrontEnd.Automation
 {
@@ -446,8 +448,12 @@ namespace SOEM_FrontEnd.Automation
                 return false;
             }
 
-            //새로운 매핑 필요하면 여기서 진행되어야 함.
-
+            for (int slave = 1; slave <= _ECClient.SlaveCount; slave++)
+            {
+                var store = Datamap.Instance.GetSlave(slave);
+                if (store?.MdpResolver != null)
+                    ScanMdpModules(store);
+            }
 
             SetCurrentState(eStateSequenceName.PreOp);
 
@@ -455,6 +461,53 @@ namespace SOEM_FrontEnd.Automation
 
 
             return true; 
+        }
+
+        private void ScanMdpModules(SlaveStore store)
+        {
+            const ushort detectedModules = 0xF050;
+            ushort slave = (ushort)store.SlaveNo;
+            MdpResolver resolver = store.MdpResolver;
+            store.MdpLayout = null;
+
+            var count = ReadPointByWorker(slave, detectedModules, 0, 1)?.LastRaw;
+            if (count is not { Length: 1 })
+            {
+                _log.LogWarning("MDP module list unavailable. Slave={Slave}, Index=0xF050", slave);
+                store.SdoStore.ReplaceModuleObjects(slave, new MdpLayout());
+                return;
+            }
+
+            var idents = new uint[count[0]];
+            for (int slot = 0; slot < idents.Length; slot++)
+            {
+                var ident = ReadPointByWorker(slave, detectedModules, (byte)(slot + 1), 4)?.LastRaw;
+                if (ident is not { Length: 4 })
+                {
+                    _log.LogWarning("MDP module list read failed. Slave={Slave}, Slot={Slot}", slave, slot + 1);
+                    store.SdoStore.ReplaceModuleObjects(slave, new MdpLayout());
+                    return;
+                }
+                idents[slot] = ReadUInt32LE(ident);
+            }
+
+            uint? onlineIndexDistance = null;
+            if (resolver.SlotIndexIncrement == null && idents.Length > 1)
+            {
+                var distance = ReadPointByWorker(slave, 0xF000, 1, 2)?.LastRaw;
+                if (distance is { Length: 2 })
+                    onlineIndexDistance = ReadUInt16LE(distance);
+            }
+
+            MdpLayout layout = resolver.Resolve(idents, onlineIndexDistance, (slot, ident, name) =>
+            {
+                if (name == null)
+                    _log.LogWarning("ESI module definition unavailable. Slave={Slave}, Slot={Slot}, Ident=0x{Ident:X8}", slave, slot, ident);
+                else
+                    _log.LogInformation("MDP module detected. Slave={Slave}, Slot={Slot}, Ident=0x{Ident:X8}, Name={Name}", slave, slot, ident, name);
+            });
+            store.SdoStore.ReplaceModuleObjects(slave, layout);
+            store.MdpLayout = layout;
         }
 
         private bool MoveToSafeOPCore()
@@ -470,6 +523,22 @@ namespace SOEM_FrontEnd.Automation
                 // soem_get_slave_inout_size로 크기 확보 (config_map 이후라 가능)
                 SOEMNative.soem_get_slave_inout_size(i, out int inBytes, out int outBytes, out int inBits, out int outBits);
 
+                bool isMdp = store.MdpResolver != null;
+                if (isMdp && store.MdpLayout == null)
+                    ScanMdpModules(store);
+                MdpLayout mdpLayout = store.MdpLayout;
+
+                List<uint> rxAllMapList = null;
+                List<uint> txAllMapList = null;
+                bool pdoMapReadOk = false;
+                if (isMdp || store.DeviceMode != DeviceMode.NormalIO)
+                {
+                    pdoMapReadOk = TryReadCurrentPdoMaps(i, out rxAllMapList, out txAllMapList,
+                        mdpLayout, outBits, inBits);
+                }
+                if (mdpLayout != null && !pdoMapReadOk)
+                    return false;
+
                 //프로파일 설정.
                 switch (store.DeviceMode)
                 {
@@ -477,7 +546,10 @@ namespace SOEM_FrontEnd.Automation
                     case DeviceMode.NormalIO:
                         {
                             //
-                            store.BaseProfile = new NormalOProfile(rxSize: outBytes, txSize: inBytes, i, _ECClient);
+                            var profile = new NormalOProfile(rxSize: outBytes, txSize: inBytes, i, _ECClient);
+                            if (isMdp)
+                                profile.SetPdoMapping(rxAllMapList, txAllMapList, mdpLayout);
+                            store.BaseProfile = profile;
                             //Console.WriteLine($"Slave {i} - NormalIO");
                             _log.LogInformation($"Slave {i} - NormalIO");
                             break;
@@ -500,10 +572,6 @@ namespace SOEM_FrontEnd.Automation
 
                             //ESI없으면 normalIO로 이동.
 
-                            List<uint> rxAllMapList;
-                            List<uint> txAllMapList;
-
-                            bool pdoMapReadOk = TryReadCurrentPdoMaps(i, out rxAllMapList, out txAllMapList);
                             bool is402 = false;
 
                             if (pdoMapReadOk)
@@ -522,7 +590,7 @@ namespace SOEM_FrontEnd.Automation
                                 }
 
 
-                                ppmode.SetPdoMapping(rxAllMapList, txAllMapList);
+                                ppmode.SetPdoMapping(rxAllMapList, txAllMapList, mdpLayout);
                                 store.BaseProfile = ppmode;
 
                                 //Console.WriteLine($"Slave {i} - 402Drive Profile. PPMode Set");
@@ -544,7 +612,7 @@ namespace SOEM_FrontEnd.Automation
                                     NormalValueProfile valueProfile =
                                         new NormalValueProfile(rxSize: outBytes, txSize: inBytes, i, _ECClient);
 
-                                    valueProfile.SetPdoMapping(rxAllMapList, txAllMapList);
+                                    valueProfile.SetPdoMapping(rxAllMapList, txAllMapList, mdpLayout);
 
                                     store.BaseProfile = valueProfile;
 
@@ -561,7 +629,7 @@ namespace SOEM_FrontEnd.Automation
                                     NormalOProfile normalIoProfile =
                                         new NormalOProfile(rxSize: outBytes, txSize: inBytes, i, _ECClient);
 
-                                    normalIoProfile.SetPdoMapping(rxAllMapList, txAllMapList);
+                                    normalIoProfile.SetPdoMapping(rxAllMapList, txAllMapList, mdpLayout);
 
                                     store.BaseProfile = normalIoProfile;
 
@@ -792,15 +860,20 @@ namespace SOEM_FrontEnd.Automation
             return has6040 && has6041;
         }
 
-        private bool TryReadCurrentPdoMaps(ushort slave, out List<uint> rxAllMapList, out List<uint> txAllMapList)
+        private bool TryReadCurrentPdoMaps(ushort slave, out List<uint> rxAllMapList, out List<uint> txAllMapList,
+            MdpLayout layout, int outBits, int inBits)
         {
             rxAllMapList = new List<uint>();
             txAllMapList = new List<uint>();
 
-            bool rxOk = TryReadPdoAssignMap(slave, 0x1C12, rxAllMapList);
-            bool txOk = TryReadPdoAssignMap(slave, 0x1C13, txAllMapList);
+            bool rxOk = TryReadPdoAssignMap(slave, 0x1C12, rxAllMapList, layout, layout?.RxPdoMetadata);
+            bool txOk = TryReadPdoAssignMap(slave, 0x1C13, txAllMapList, layout, layout?.TxPdoMetadata);
 
-            if (rxOk == false && txOk == false)
+            bool mappingAvailable = layout != null
+                ? (rxOk || (outBits == 0 && rxAllMapList.Count == 0)) &&
+                    (txOk || (inBits == 0 && txAllMapList.Count == 0))
+                : rxOk || txOk;
+            if (!mappingAvailable)
             {
                 _log.LogWarning(
                     "PDO map read failed. Slave={Slave}, RxOk={RxOk}, TxOk={TxOk}",
@@ -823,8 +896,10 @@ namespace SOEM_FrontEnd.Automation
         }
 
 
-        private bool TryReadPdoAssignMap(ushort slave, ushort assignIndex, List<uint> allMapList)
+        private bool TryReadPdoAssignMap(ushort slave, ushort assignIndex, List<uint> allMapList,
+            MdpLayout layout, List<ESIPDOEntry> metadata)
         {
+            metadata?.Clear();
             if (allMapList == null)
             {
                 return false;
@@ -903,9 +978,9 @@ namespace SOEM_FrontEnd.Automation
 
                 int elementCount = mapCountPoint.LastRaw[0];
 
-                for (byte sub = 1; sub <= elementCount; sub++)
+                for (int sub = 1; sub <= elementCount; sub++)
                 {
-                    SDOPoint mapPoint = ReadPointByWorker(slave, pdoMapIndex, sub, 4);
+                    SDOPoint mapPoint = ReadPointByWorker(slave, pdoMapIndex, (byte)sub, 4);
 
                     if (mapPoint == null ||
                         mapPoint.LastRaw == null ||
@@ -923,6 +998,8 @@ namespace SOEM_FrontEnd.Automation
                     uint map = ReadUInt32LE(mapPoint.LastRaw);
 
                     allMapList.Add(map);
+                    if (metadata != null)
+                        metadata.Add(layout.PdoEntries.GetValueOrDefault((pdoMapIndex, map)));
                 }
             }
 
